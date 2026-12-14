@@ -41,6 +41,23 @@ Inspired by [BBDuk](https://archive.jgi.doe.gov/data-and-tools/software-tools/bb
 - Builds a serialized reference k-mer index using Bincode if `--binref <file>` is provided from references provided with `--ref <file>`
 - Uses saved index on subsequent runs if `--binref <file>` is included
 
+**K-mer alphabets** (exact mode only):
+- `--alphabet nt` (default) matches nucleotide k-mers
+- `--alphabet aa20`, `murphy10` or `dayhoff6` translates reference and reads in all six reading frames and matches amino-acid k-mers, so reads still match after changes that keep the protein the same. `murphy10` and `dayhoff6` merge similar amino acids into 10 and 6 groups
+- `--alphabet wobble` matches nucleotide seeds that read two bases and skip the third (`11011...011`), so changes at a codon's third position do not break them
+
+**Index filters** (exact mode only):
+- `--subtract <file>` removes listed k-mers, such as those shared with a host genome
+- `--mindistinct <int>` and `--minentropy <bits>` remove repetitive k-mers such as poly-A or poly-Q runs
+
+**Two indexes in one run**:
+- `--binref2 <file>` adds a second saved index with its own k, alphabet and hit rule
+- A read matches when either index matches it. See [Screening with two indexes](#screening-with-two-indexes)
+
+**Paired hit counting and hit profiles**:
+- `--pairhits` adds up the hits of both reads of a pair before comparing with `--minhits`
+- `--profile <file>` writes every k-mer hit of every read to a TSV file
+
 ---
 
 ## **Installation**
@@ -77,6 +94,62 @@ This command:
 2. Reads input reads from `reads.fq` into chunks of size 10,000
 3. Processes each read into 21-mers and checks against reference index
 4. Outputs matched reads to `matched.fq` and unmatched reads to `unmatched.fq`
+
+---
+
+## **Screening with two indexes**
+
+Different kinds of k-mer catch different reads. Wobble seeds do well on reads that differ from the reference anywhere, and translated k-mers do well on protein-coding reads that have drifted further. Running both and keeping a read that either one matches catches more than either alone.
+
+Nucleaze supports **two** indexes per run: the main one (`--ref` or `--binref`) and a second one (`--binref2`). To combine more than two, run nucleaze again on the unmatched reads (`--outu`) with the next index.
+
+The second index must be a saved index, so build each index first:
+
+```bash
+# Build and save each index (any small reads file will do for --in)
+nucleaze --in reads.fq --ref refs.fa --k 12 --alphabet wobble   --mindistinct 6 --saveref wobble.bin
+nucleaze --in reads.fq --ref refs.fa --k 13 --alphabet murphy10 --minentropy 2  --saveref murphy.bin
+
+# Screen paired reads with both
+nucleaze --in R1.fq --in2 R2.fq --outm matched.fq --outu unmatched.fq \
+  --binref wobble.bin --k 12 --alphabet wobble \
+  --binref2 murphy.bin --k2 13 --alphabet2 murphy10 --minhits2 3 --pairhits2
+```
+
+Here a pair is a match if either read has one wobble-seed hit, or if the two reads have three Murphy-10 hits between them.
+
+Each index keeps its own settings: `--k`, `--alphabet`, `--minhits` and `--pairhits` apply to the main index, and `--k2`, `--alphabet2`, `--minhits2` and `--pairhits2` to the second. The index filters (`--subtract`, `--mindistinct`, `--minentropy`) apply to the main index only, so filter the second index when you build it. `--canonical` applies to both. `--binref2` cannot be used with `--fpr` or `--profile`.
+
+To remove k-mers shared with a host genome from an index:
+
+```bash
+nucleaze --binref wobble.bin --k 12 --alphabet wobble --sharedwith host.fa --sharedout shared.bin
+nucleaze --in reads.fq --binref wobble.bin --k 12 --alphabet wobble --subtract shared.bin --saveref wobble-nohost.bin
+```
+
+---
+
+## **Options for alphabets, filters and profiling**
+
+All of these need exact mode (`--fpr` unset or 0), except `--profile`.
+
+| Option | What it does |
+|---|---|
+| `--alphabet <name>` | `nt` (default), `aa20`, `murphy10`, `dayhoff6` or `wobble`. For the amino-acid alphabets `--k` counts residues (at most 12, 16 and 21) and a stop codon ends a k-mer. For `wobble`, `--k` counts two-base letters (at most 16): `--k 12` reads 24 bases over a span of 35, and both strands give the same seed. |
+| `--mindistinct <int>` | Remove index k-mers with fewer than this many different letters. A letter is a base (`nt`), a two-base group (`wobble`), or an amino acid or amino-acid group. |
+| `--minentropy <bits>` | Remove index k-mers whose letter composition has less Shannon entropy than this. |
+| `--subtract <file>` | Remove the k-mers listed in this file (the format `--sharedout` writes) from the index. |
+| `--sharedwith <fasta>` `--sharedout <file>` | Write the index k-mers that also occur in another FASTA, such as a host genome, then exit. |
+| `--binref2 <file>` | Second saved index. A read matches when either index matches it. Needs `--k2`. |
+| `--k2 <int>` | K-mer size of the second index. |
+| `--alphabet2 <name>` | Alphabet of the second index (default `nt`). |
+| `--minhits2 <int>` | Minimum hits for the second index (default 1). |
+| `--pairhits2` | `--pairhits` for the second index. |
+| `--pairhits` | Paired input: a pair matches when its two reads' hits add up to `--minhits`, instead of either read reaching it alone. |
+| `--profile <file>` | Write a TSV row for every read with at least one hit, listing the position and value of every hit. Reads are scanned in full, so this is slower. With an amino-acid alphabet each hit also records its reading frame. |
+| `--seqidmap <file>` | With `--ref`: write every reference k-mer with the number of the first reference sequence that contains it, plus `<file>.names.tsv`, then exit. |
+
+With `--saveref`, an index changed by `--subtract`, `--mindistinct` or `--minentropy` is saved in its reduced form, also when it was loaded with `--binref`.
 
 ---
 
