@@ -72,14 +72,40 @@ OUTPUT PARAMETERS: use 'stdout.fa / stdout.fq to pipe to stdout'
                         judged on its own. Exact mode only.
 
 K-MER ALPHABET
-    --alphabet nt       nt, aa20, murphy10 or dayhoff6. Anything but nt
-                        translates reference and reads in all six reading
-                        frames and matches amino-acid k-mers; --k then counts
-                        residues (at most 12, 16 and 21) and a stop codon ends
-                        a k-mer. murphy10 and dayhoff6 merge similar amino
-                        acids into 10 and 6 groups. Exact mode only. With
-                        --profile, each hit also records its reading frame
-                        (0-2 forward, 3-5 reverse complement).
+    --alphabet nt       nt, aa20, murphy10, dayhoff6 or wobble. aa20, murphy10
+                        and dayhoff6 translate reference and reads in all six
+                        reading frames and match amino-acid k-mers; --k then
+                        counts residues (at most 12, 16 and 21) and a stop
+                        codon ends a k-mer. murphy10 and dayhoff6 merge similar
+                        amino acids into 10 and 6 groups. With --profile, each
+                        hit also records its reading frame (0-2 forward, 3-5
+                        reverse complement).
+                        wobble matches nucleotide seeds that read two bases and
+                        skip the third (11011...011), so changes at a codon's
+                        third position do not break them. --k then counts the
+                        two-base letters (at most 16): --k 12 reads 24 bases
+                        over a span of 35. Both strands give the same seed;
+                        --profile reports frame 0. All but nt: exact mode only.
+
+INDEX FILTERS (exact mode only)
+    --mindistinct 0     Remove index k-mers with fewer than this many different
+                        letters, such as poly-A or poly-Q runs. A letter is a
+                        base (nt), a two-base group (wobble) or an amino acid
+                        or amino-acid group. With --saveref the reduced index
+                        is saved, also when it was loaded with --binref.
+    --minentropy 0      Remove index k-mers whose letter composition has less
+                        Shannon entropy than this many bits.
+
+SECOND INDEX
+    --binref2 <file>    A second saved index (built earlier with --saveref).
+                        A read matches when either index matches it, so a
+                        nucleotide or wobble screen can run together with a
+                        translated one. Needs --k2. Not with --profile or
+                        --fpr. --canonical applies to both indexes.
+    --k2 <int>          K-mer size of the second index.
+    --alphabet2 nt      Alphabet of the second index.
+    --minhits2 1        Minimum matches for the second index.
+    --pairhits2         --pairhits for the second index.
 
 MEMORY & PERFORMANCE PARAMETERS
     --k 21              (-k) K-mer size (number of bases per k-mer). Ranges
@@ -205,6 +231,34 @@ struct Args {
     /// Paired input: a pair matches when both reads' k-mer hits together reach minhits
     #[arg(long)]
     pairhits: bool,
+
+    /// Remove index k-mers with fewer different letters than this
+    #[arg(long)]
+    mindistinct: Option<u32>,
+
+    /// Remove index k-mers whose letters have less entropy (bits) than this
+    #[arg(long)]
+    minentropy: Option<f64>,
+
+    /// Second saved index; a read matches when either index matches it
+    #[arg(long)]
+    binref2: Option<String>,
+
+    /// K-mer size of the second index
+    #[arg(long)]
+    k2: Option<usize>,
+
+    /// Alphabet of the second index
+    #[arg(long)]
+    alphabet2: Option<String>,
+
+    /// Min number of k-mer hits for the second index
+    #[arg(long)]
+    minhits2: Option<u8>,
+
+    /// --pairhits for the second index
+    #[arg(long)]
+    pairhits2: bool,
 }
 
 fn main() -> io::Result<()> {

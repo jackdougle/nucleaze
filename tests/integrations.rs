@@ -2023,3 +2023,310 @@ fn test_pairhits_is_rejected_in_bloom_mode() {
         .failure()
         .stderr(predicate::str::contains("--pairhits needs exact mode"));
 }
+
+fn reverse_complement(seq: &str) -> String {
+    seq.chars()
+        .rev()
+        .map(|b| match b {
+            'A' => 'T',
+            'C' => 'G',
+            'G' => 'C',
+            'T' => 'A',
+            other => other,
+        })
+        .collect()
+}
+
+#[test]
+fn test_wobble_alphabet_matches_through_third_position_changes() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let index_path = temp.path().join("wobble.bin");
+    let matched_path = temp.path().join("matched.fq");
+
+    let gene = "ATGGCTAAATGGGATGAACGTCATATT";
+    // Every third base (the codon's last) changed.
+    let changed: String = gene
+        .chars()
+        .enumerate()
+        .map(|(i, b)| match (i % 3, b) {
+            (2, 'A') => 'C',
+            (2, _) => 'A',
+            (_, b) => b,
+        })
+        .collect();
+    let changed_rc = reverse_complement(&changed);
+    create_fasta(&ref_path, &[("gene", gene)]).unwrap();
+    let qual = "I".repeat(27);
+    create_fastq(
+        &reads_path,
+        &[
+            ("fwd", &changed, &qual),
+            ("rev", &changed_rc, &qual),
+            ("other", "ACACACACACACACACACACACACACA", &qual),
+        ],
+    )
+    .unwrap();
+
+    // Seeds of 5 two-base letters span 14 bases; the five windows that start on a codon
+    // boundary survive the changes.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--saveref")
+        .arg(&index_path)
+        .arg("--outm")
+        .arg(&matched_path)
+        .args(["--k", "5", "--alphabet", "wobble", "--minhits", "5"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t2 reads"));
+    let matched = fs::read_to_string(&matched_path).unwrap();
+    assert!(matched.contains("@fwd") && matched.contains("@rev"));
+
+    // One more hit than the surviving windows is not reached.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&index_path)
+        .args(["--k", "5", "--alphabet", "wobble", "--minhits", "6"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Loaded"))
+        .stdout(predicate::str::contains("Matches:\t\t0 reads"));
+
+    // Plain nucleotide k-mers reading the same number of bases find nothing.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .args(["--k", "10", "--canonical"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t0 reads"));
+
+    // The saved index is refused for another alphabet.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&index_path)
+        .args(["--k", "5", "--alphabet", "murphy10"])
+        .assert()
+        .stderr(predicate::str::contains(
+            "Invalid serialized reference file",
+        ));
+}
+
+#[test]
+fn test_low_complexity_filters_remove_repetitive_index_kmers() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let index_path = temp.path().join("filtered.bin");
+
+    create_fasta(
+        &ref_path,
+        &[("ref", "AAAAAAAAAAAAAAAAAAAAACGTTGCAAGCTTCGGATCC")],
+    )
+    .unwrap();
+    create_fastq(
+        &reads_path,
+        &[
+            ("polya", "AAAAAAAAAAAAAAA", "IIIIIIIIIIIIIII"),
+            ("real", "ACGTTGCAAGCTTCGG", "IIIIIIIIIIIIIIII"),
+        ],
+    )
+    .unwrap();
+
+    let run = |extra: &[&str]| {
+        let mut cmd = nucleaze_cmd();
+        cmd.arg("--in")
+            .arg(&reads_path)
+            .arg("--ref")
+            .arg(&ref_path)
+            .args(["--k", "8"])
+            .args(extra);
+        cmd.assert()
+    };
+
+    run(&[])
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t2 reads"));
+    // Only AAAAAAAA has a single letter.
+    run(&["--mindistinct", "2"])
+        .success()
+        .stdout(predicate::str::contains("Removed 1 low-complexity k-mer(s)"))
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+    run(&["--minentropy", "1.0"])
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+    run(&["--mindistinct", "2", "--fpr", "0.01"])
+        .failure()
+        .stderr(predicate::str::contains("need exact mode"));
+
+    // The reduced index is what gets saved.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--saveref")
+        .arg(&index_path)
+        .args(["--k", "8", "--mindistinct", "2"])
+        .assert()
+        .success();
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&index_path)
+        .args(["--k", "8"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Loaded"))
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+}
+
+#[test]
+fn test_second_index_matches_reads_that_either_index_matches() {
+    let temp = TempDir::new().unwrap();
+    let nt_ref = temp.path().join("nt.fa");
+    let gene_ref = temp.path().join("gene.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let nt_index = temp.path().join("nt.bin");
+    let aa_index = temp.path().join("aa.bin");
+    let matched_path = temp.path().join("matched.fq");
+
+    create_fasta(&nt_ref, &[("nt", "TCGATCGGCTAAGCTTAGGCATCGATGC")]).unwrap();
+    // M A K W D E R H I, and a read with one silent change (GCT -> GCC).
+    create_fasta(&gene_ref, &[("gene", "ATGGCTAAATGGGATGAACGTCATATT")]).unwrap();
+    let qual27 = "I".repeat(27);
+    create_fastq(
+        &reads_path,
+        &[
+            ("by_nt", "TCGATCGGCTAAGCTTAGGC", &"I".repeat(20)),
+            ("by_aa", "ATGGCCAAATGGGATGAACGTCATATT", &qual27),
+            ("neither", "ACACACACACACACACACACACACACA", &qual27),
+        ],
+    )
+    .unwrap();
+
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&nt_ref)
+        .arg("--saveref")
+        .arg(&nt_index)
+        .args(["--k", "12"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&gene_ref)
+        .arg("--saveref")
+        .arg(&aa_index)
+        .args(["--k", "7", "--alphabet", "aa20", "--minhits", "3"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+
+    let both = |extra: &[&str]| {
+        let mut cmd = nucleaze_cmd();
+        cmd.arg("--in")
+            .arg(&reads_path)
+            .arg("--binref")
+            .arg(&nt_index)
+            .arg("--binref2")
+            .arg(&aa_index)
+            .arg("--outm")
+            .arg(&matched_path)
+            .args(["--k", "12"])
+            .args(extra);
+        cmd.assert()
+    };
+
+    both(&["--k2", "7", "--alphabet2", "aa20", "--minhits2", "3"])
+        .success()
+        .stdout(predicate::str::contains("(second index)"))
+        .stdout(predicate::str::contains("Matches:\t\t2 reads"));
+    let matched = fs::read_to_string(&matched_path).unwrap();
+    assert!(matched.contains("@by_nt") && matched.contains("@by_aa"));
+    assert!(!matched.contains("@neither"));
+
+    // The second index keeps its own threshold: a 27-base read has only 14 windows over
+    // its six frames.
+    both(&["--k2", "7", "--alphabet2", "aa20", "--minhits2", "15"])
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+
+    both(&["--alphabet2", "aa20"])
+        .failure()
+        .stderr(predicate::str::contains("--binref2 needs --k2"));
+    both(&["--k2", "6", "--alphabet2", "aa20"])
+        .failure()
+        .stderr(predicate::str::contains("could not load --binref2"));
+    both(&["--k2", "7", "--alphabet2", "aa20", "--profile", "hits.tsv"])
+        .failure()
+        .stderr(predicate::str::contains("without --binref2"));
+}
+
+#[test]
+fn test_second_index_can_add_up_the_hits_of_a_pair() {
+    let temp = TempDir::new().unwrap();
+    let nt_ref = temp.path().join("nt.fa");
+    let other_ref = temp.path().join("other.fa");
+    let r1_path = temp.path().join("r1.fq");
+    let r2_path = temp.path().join("r2.fq");
+    let nt_index = temp.path().join("nt.bin");
+    let other_index = temp.path().join("other.bin");
+
+    create_fasta(&nt_ref, &[("nt", "TCGATCGGCTAAGCTTAGGCATCGATGC")]).unwrap();
+    create_fasta(&other_ref, &[("other", "GGATCCAAGT")]).unwrap();
+    // Each mate has one 5-mer of the second reference; the first index matches nothing.
+    create_fastq(&r1_path, &[("p/1", "GGATCTTTTTTT", "IIIIIIIIIIII")]).unwrap();
+    create_fastq(&r2_path, &[("p/2", "TTTTTTTCAAGT", "IIIIIIIIIIII")]).unwrap();
+
+    for (reference, index, k) in [(&nt_ref, &nt_index, "12"), (&other_ref, &other_index, "5")] {
+        nucleaze_cmd()
+            .arg("--in")
+            .arg(&r1_path)
+            .arg("--ref")
+            .arg(reference)
+            .arg("--saveref")
+            .arg(index)
+            .args(["--k", k])
+            .assert()
+            .success();
+    }
+
+    let pair = |extra: &[&str]| {
+        let mut cmd = nucleaze_cmd();
+        cmd.arg("--in")
+            .arg(&r1_path)
+            .arg("--in2")
+            .arg(&r2_path)
+            .arg("--binref")
+            .arg(&nt_index)
+            .arg("--binref2")
+            .arg(&other_index)
+            .args(["--k", "12", "--k2", "5", "--minhits2", "2"])
+            .args(extra);
+        cmd.assert()
+    };
+    pair(&[])
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t0 reads"));
+    pair(&["--pairhits2"])
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t2 reads"));
+}

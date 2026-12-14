@@ -1,6 +1,7 @@
 //! I/O for reference indexing and read processing operations using k-mers
 use nucleaze::kmer_ops::{
-    Alphabet, HashShards, KmerProcessor, KmerStore, MiniBloom, encode, per_kmer_fpr,
+    Alphabet, ComplexityFilter, HashShards, KmerProcessor, KmerStore, MiniBloom, encode,
+    per_kmer_fpr,
 };
 
 use std::cmp::Ordering;
@@ -96,6 +97,33 @@ type CountFn = Arc<dyn Fn(&[u8]) -> u8 + Send + Sync>;
 struct PairSum {
     count: CountFn,
     min_hits: u8,
+}
+
+/// One index and its pass rule. With `--binref2` a run has two screens, and a read
+/// matches when either screen matches it.
+#[derive(Clone)]
+struct Screen {
+    read: ReadFn,
+    pair_sum: Option<PairSum>,
+}
+
+impl Screen {
+    /// Per-read match flags for the reads of one arena.
+    fn matches(&self, arena: &[u8], offsets: &[(u32, u32, u32, u32, u32, u32)]) -> Vec<bool> {
+        let seq_of = |&(_, _, seq_start, seq_len, _, _): &(u32, u32, u32, u32, u32, u32)| {
+            &arena[seq_start as usize..(seq_start + seq_len) as usize]
+        };
+        match &self.pair_sum {
+            Some(pair_sum) => {
+                let counts: Vec<usize> = offsets
+                    .iter()
+                    .map(|o| (pair_sum.count)(seq_of(o)) as usize)
+                    .collect();
+                pair_matches(&counts, pair_sum.min_hits.max(1) as usize)
+            }
+            None => offsets.iter().map(|o| (self.read)(seq_of(o))).collect(),
+        }
+    }
 }
 
 /// Turns per-read hit counts into per-read match flags, one pair at a time: both reads
@@ -211,7 +239,7 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
     let alphabet = match Alphabet::parse(args.alphabet.as_deref().unwrap_or("nt")) {
         Some(alphabet) => alphabet,
         None => {
-            eprintln!("Error: --alphabet must be nt, aa20, murphy10 or dayhoff6");
+            eprintln!("Error: --alphabet must be nt, aa20, murphy10, dayhoff6 or wobble");
             exit(1);
         }
     };
@@ -245,6 +273,51 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
     }
     let shared_with = args.sharedwith;
     let shared_out = args.sharedout.unwrap_or_default();
+
+    let complexity = ComplexityFilter {
+        min_distinct: args.mindistinct.unwrap_or(0),
+        min_entropy: args.minentropy.unwrap_or(0.0),
+    };
+    if complexity.is_active() && fpr > 0.0 {
+        eprintln!("Error: --mindistinct and --minentropy need exact mode (--fpr 0)");
+        exit(1);
+    }
+
+    // `--binref2`: a second saved index with its own k, alphabet and pass rule.
+    let second = match &args.binref2 {
+        None => None,
+        Some(path) => {
+            let Some(k2) = args.k2 else {
+                eprintln!("Error: --binref2 needs --k2");
+                exit(1);
+            };
+            let Some(alphabet2) = Alphabet::parse(args.alphabet2.as_deref().unwrap_or("nt"))
+            else {
+                eprintln!("Error: --alphabet2 must be nt, aa20, murphy10, dayhoff6 or wobble");
+                exit(1);
+            };
+            if k2 == 0 || k2 > alphabet2.max_k() {
+                eprintln!(
+                    "Error: --k2 {} is out of range for --alphabet2 {} (1 to {})",
+                    k2,
+                    alphabet2.name(),
+                    alphabet2.max_k()
+                );
+                exit(1);
+            }
+            if fpr > 0.0 {
+                eprintln!("Error: --binref2 needs exact mode (--fpr 0)");
+                exit(1);
+            }
+            if profile_path.is_some() {
+                eprintln!("Error: --profile records one index; run it without --binref2");
+                exit(1);
+            }
+            Some((path.clone(), k2, alphabet2))
+        }
+    };
+    let min_hits2 = args.minhits2.unwrap_or(1);
+    let pair_hits2 = args.pairhits2;
 
     if let Some(map_path) = args.seqidmap {
         return match write_seq_id_map(
@@ -318,8 +391,10 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
                     };
 
                     return run_inner(
-                        read_fn,
-                        None,
+                        vec![Screen {
+                            read: read_fn,
+                            pair_sum: None,
+                        }],
                         profile_spec(&profile_path, &processor),
                         input,
                         in2,
@@ -378,8 +453,10 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
         };
 
         run_inner(
-            read_fn,
-            None,
+            vec![Screen {
+                read: read_fn,
+                pair_sum: None,
+            }],
             profile_spec(&profile_path, &processor),
             input,
             in2,
@@ -447,6 +524,18 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
             }
         }
 
+        // `--mindistinct` / `--minentropy`: drop index k-mers whose letters are too
+        // repetitive. The metadata k-mer stays.
+        if complexity.is_active() {
+            let sentinel = processor.sentinel();
+            let (k, bits) = (processor.k, processor.alphabet().bits());
+            let removed = processor
+                .ref_kmers
+                .retain(|kmer| *kmer == sentinel || complexity.keeps(*kmer, k, bits));
+            println!("Removed {} low-complexity k-mer(s)", removed);
+            subtracted |= removed > 0;
+        }
+
         // A loaded index is saved again only if it was changed.
         if !loaded || subtracted {
             if !save_kmers_path.is_empty() {
@@ -488,10 +577,47 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
             },
             min_hits,
         });
+        let mut screens = vec![Screen {
+            read: read_fn,
+            pair_sum,
+        }];
+
+        if let Some((path, k2, alphabet2)) = second {
+            let mut store2 = HashShards::new(0, 0.0);
+            if !try_deserialize_hash(&path, &mut store2, alphabet2.sentinel(k2)) {
+                eprintln!(
+                    "Error: could not load --binref2 {} as a k={} {} index",
+                    path,
+                    k2,
+                    alphabet2.name()
+                );
+                exit(1);
+            }
+            let processor2 = Arc::new(
+                KmerProcessor::new(k2, min_hits2, use_canonical, store2).with_alphabet(alphabet2),
+            );
+            println!(
+                "Loaded {} k-mer(s) from {} (second index)",
+                processor2.num_kmers() - 1,
+                path
+            );
+            screens.push(Screen {
+                read: {
+                    let p = processor2.clone();
+                    Arc::new(move |seq: &[u8]| p.process_read(seq))
+                },
+                pair_sum: pair_hits2.then(|| PairSum {
+                    count: {
+                        let p = processor2.clone();
+                        Arc::new(move |seq: &[u8]| p.hit_count(seq))
+                    },
+                    min_hits: min_hits2,
+                }),
+            });
+        }
 
         run_inner(
-            read_fn,
-            pair_sum,
+            screens,
             profile_spec(&profile_path, &processor),
             input,
             in2,
@@ -508,8 +634,7 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
 }
 
 fn run_inner(
-    read_fn: ReadFn,
-    pair_sum: Option<PairSum>,
+    screens: Vec<Screen>,
     profile: Option<ProfileSpec>,
     input: InputSource,
     in2: Option<String>,
@@ -543,8 +668,7 @@ fn run_inner(
     match process_reads(
         input,
         in2_path,
-        read_fn,
-        pair_sum,
+        screens,
         profile,
         &outm_path,
         &outu_path,
@@ -1150,8 +1274,7 @@ fn detect_mode(
 fn process_reads(
     input: InputSource,
     reads2_path: String,
-    read_fn: ReadFn,
-    pair_sum: Option<PairSum>,
+    screens: Vec<Screen>,
     profile: Option<ProfileSpec>,
     matched_path: &str,
     unmatched_path: &str,
@@ -1200,7 +1323,15 @@ fn process_reads(
     let profile_frames = profile.as_ref().is_some_and(|p| p.frames);
     let paired = process_mode != ProcessMode::Unpaired;
     // Single-end input has no pairs to add up, so every read is judged on its own.
-    let pair_sum = if paired { pair_sum } else { None };
+    let screens: Arc<Vec<Screen>> = Arc::new(
+        screens
+            .into_iter()
+            .map(|screen| Screen {
+                pair_sum: if paired { screen.pair_sum } else { None },
+                ..screen
+            })
+            .collect(),
+    );
 
     // Parser thread fills arenas and sends them for k-mer matching.
     let worker_thread = thread::spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -1221,8 +1352,7 @@ fn process_reads(
         let process_arena = |local_arena: Vec<u8>,
                              local_offsets: Vec<(u32, u32, u32, u32, u32, u32)>,
                              arena_slot: ArenaSlotGuard| {
-            let read_fn = read_fn.clone();
-            let pair_sum = pair_sum.clone();
+            let screens = screens.clone();
             let profile_fn = profile_fn.clone();
             let sender = parallel_sender.clone();
             let current_chunk_pos = parellel_chunk_pos.fetch_add(1, AtomicOrdering::SeqCst);
@@ -1232,27 +1362,17 @@ fn process_reads(
                 // multiple arena tasks in parallel. This avoids nested parallelism.
                 let mut profile_rows: Vec<u8> = Vec::new();
                 let matches: Vec<bool> = match &profile_fn {
-                    None => match &pair_sum {
-                        Some(pair_sum) => {
-                            let counts: Vec<usize> = local_offsets
-                                .iter()
-                                .map(|(_, _, seq_start, seq_len, _, _)| {
-                                    let seq = &local_arena
-                                        [*seq_start as usize..(*seq_start + *seq_len) as usize];
-                                    (pair_sum.count)(seq) as usize
-                                })
-                                .collect();
-                            pair_matches(&counts, pair_sum.min_hits.max(1) as usize)
+                    None => {
+                        // A read matches when any screen matches it.
+                        let mut matches = screens[0].matches(&local_arena, &local_offsets);
+                        for screen in &screens[1..] {
+                            let other = screen.matches(&local_arena, &local_offsets);
+                            for (flag, hit) in matches.iter_mut().zip(other) {
+                                *flag |= hit;
+                            }
                         }
-                        None => local_offsets
-                            .iter()
-                            .map(|(_, _, seq_start, seq_len, _, _)| {
-                                let seq = &local_arena
-                                    [*seq_start as usize..(*seq_start + *seq_len) as usize];
-                                read_fn(seq)
-                            })
-                            .collect(),
-                    },
+                        matches
+                    }
                     Some((profile_read, min_hits)) => {
                         let mut hits: Vec<(u32, u64)> = Vec::new();
                         let counts: Vec<usize> = local_offsets
@@ -1284,7 +1404,7 @@ fn process_reads(
                                 hits.len()
                             })
                             .collect();
-                        match &pair_sum {
+                        match &screens[0].pair_sum {
                             Some(_) => pair_matches(&counts, *min_hits),
                             None => counts.iter().map(|&c| c >= *min_hits).collect(),
                         }

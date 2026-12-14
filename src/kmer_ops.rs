@@ -97,6 +97,18 @@ impl HashShards {
         self.index[idx].remove(kmer)
     }
 
+    /// Keep only the k-mers for which `keep` returns true; returns how many were removed.
+    pub fn retain<F: Fn(&u64) -> bool + Sync>(&mut self, keep: F) -> usize {
+        self.index
+            .par_iter_mut()
+            .map(|set| {
+                let before = set.len();
+                set.retain(|kmer| keep(kmer));
+                before - set.len()
+            })
+            .sum()
+    }
+
     /// Tranpose reference index to a serializable format.
     pub fn serialize(&self) -> Vec<Vec<u64>> {
         self.index
@@ -518,6 +530,50 @@ pub enum Alphabet {
     Murphy10,
     /// Dayhoff 6 groups: AGPST, C, DENQ, FWY, HKR, ILMV.
     Dayhoff6,
+    /// Nucleotide seeds that skip every third base (pattern 11011...011), so a change at
+    /// a codon's third position leaves the seeds of that phase intact. A letter is a pair
+    /// of adjacent bases; `k` counts letters, so a seed reads 2k bases and spans 3k - 1.
+    /// Both strands of a window give the same seed.
+    Wobble,
+}
+
+/// How varied the letters of a packed k-mer are: the number of different letters, and
+/// the Shannon entropy of the letter composition in bits. `bits` is the width of one
+/// letter (`Alphabet::bits`).
+pub fn letter_complexity(kmer: u64, k: usize, bits: u32) -> (u32, f64) {
+    let mut counts = [0u8; 32];
+    let mask = (1u64 << bits) - 1;
+    for j in 0..k {
+        counts[((kmer >> (bits as usize * j)) & mask) as usize] += 1;
+    }
+    let mut distinct = 0u32;
+    let mut entropy = 0.0f64;
+    for &count in counts.iter().filter(|&&c| c > 0) {
+        distinct += 1;
+        let share = count as f64 / k as f64;
+        entropy -= share * share.log2();
+    }
+    (distinct, entropy)
+}
+
+/// Minimum letter variety an index k-mer must have (`--mindistinct`, `--minentropy`).
+/// Repetitive k-mers such as poly-Q or microsatellite seeds match unrelated genomes by
+/// chance far more often than they identify a reference.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComplexityFilter {
+    pub min_distinct: u32,
+    pub min_entropy: f64,
+}
+
+impl ComplexityFilter {
+    pub fn is_active(&self) -> bool {
+        self.min_distinct > 0 || self.min_entropy > 0.0
+    }
+
+    pub fn keeps(&self, kmer: u64, k: usize, bits: u32) -> bool {
+        let (distinct, entropy) = letter_complexity(kmer, k, bits);
+        distinct >= self.min_distinct && entropy >= self.min_entropy
+    }
 }
 
 impl Alphabet {
@@ -527,6 +583,7 @@ impl Alphabet {
             "aa20" => Some(Alphabet::Aa20),
             "murphy10" => Some(Alphabet::Murphy10),
             "dayhoff6" => Some(Alphabet::Dayhoff6),
+            "wobble" => Some(Alphabet::Wobble),
             _ => None,
         }
     }
@@ -537,6 +594,7 @@ impl Alphabet {
             Alphabet::Aa20 => "aa20",
             Alphabet::Murphy10 => "murphy10",
             Alphabet::Dayhoff6 => "dayhoff6",
+            Alphabet::Wobble => "wobble",
         }
     }
 
@@ -547,6 +605,7 @@ impl Alphabet {
             Alphabet::Aa20 => 5,
             Alphabet::Murphy10 => 4,
             Alphabet::Dayhoff6 => 3,
+            Alphabet::Wobble => 4,
         }
     }
 
@@ -558,7 +617,7 @@ impl Alphabet {
     /// Residues that share a letter; the position of a group is its code.
     fn groups(self) -> &'static [&'static str] {
         match self {
-            Alphabet::Nt => &[],
+            Alphabet::Nt | Alphabet::Wobble => &[],
             Alphabet::Aa20 => &[
                 "A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "P", "Q", "R", "S",
                 "T", "V", "W", "Y",
@@ -575,6 +634,7 @@ impl Alphabet {
             Alphabet::Aa20 => 1,
             Alphabet::Murphy10 => 2,
             Alphabet::Dayhoff6 => 3,
+            Alphabet::Wobble => 4,
         };
         u64::MAX ^ k as u64 ^ (tag << 8)
     }
@@ -648,6 +708,35 @@ impl Translator {
     /// `f` returns false to stop early.
     #[inline(always)]
     pub fn for_each_kmer<F: FnMut(u32, u8, u64) -> bool>(&self, seq: &[u8], mut f: F) {
+        if self.alphabet == Alphabet::Wobble {
+            // Seeds of k two-base letters with one skipped base between letters. The
+            // pattern reads the same backwards, so the smaller of a window's seed and
+            // its reverse complement's seed is one value for both strands.
+            let span = 3 * self.k - 1;
+            let mut fwd = [0u64; 3];
+            let mut rev = [0u64; 3];
+            let mut valid = 0usize;
+            let mut prev = 0u64;
+            for (i, &base) in seq.iter().enumerate() {
+                let Some(bits) = encode(base) else {
+                    valid = 0;
+                    continue;
+                };
+                valid += 1;
+                if valid >= 2 {
+                    let r = i % 3;
+                    fwd[r] = ((fwd[r] << 4) | (prev << 2) | bits) & self.cap;
+                    rev[r] = (rev[r] >> 4) | ((((bits ^ 3) << 2) | (prev ^ 3)) << self.top_shift);
+                    if valid >= span
+                        && !f((i + 1 - span) as u32, 0, std::cmp::min(fwd[r], rev[r]))
+                    {
+                        return;
+                    }
+                }
+                prev = bits;
+            }
+            return;
+        }
         let need = self.k as u32;
         let span = 3 * self.k;
         let mut codon = 0usize;
@@ -1207,6 +1296,125 @@ pub fn encode(b: u8) -> Option<u64> {
 
     let v = unsafe { *BASE_TABLE.get_unchecked(b as usize) };
     if v == 0xFF { None } else { Some(v as u64) }
+}
+
+#[cfg(test)]
+mod complexity_tests {
+    use super::*;
+
+    #[test]
+    fn letter_complexity_counts_letters_and_entropy() {
+        // Four 2-bit letters: A A A A.
+        assert_eq!(letter_complexity(0, 4, 2), (1, 0.0));
+        // A C G T: every letter once, two bits of entropy.
+        let (distinct, entropy) = letter_complexity(0b00_01_10_11, 4, 2);
+        assert_eq!(distinct, 4);
+        assert!((entropy - 2.0).abs() < 1e-12);
+        // Twelve 5-bit letters, half one letter and half another: one bit.
+        let kmer = (0..12).fold(0u64, |v, j| (v << 5) | if j % 2 == 0 { 3 } else { 17 });
+        let (distinct, entropy) = letter_complexity(kmer, 12, 5);
+        assert_eq!(distinct, 2);
+        assert!((entropy - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn filter_applies_both_minimums_and_retain_removes_the_rest() {
+        let filter = ComplexityFilter {
+            min_distinct: 3,
+            min_entropy: 0.0,
+        };
+        assert!(filter.is_active());
+        assert!(!ComplexityFilter::default().is_active());
+        assert!(!filter.keeps(0b00_01_00_01, 4, 2));
+        assert!(filter.keeps(0b00_01_10_01, 4, 2));
+        let by_entropy = ComplexityFilter {
+            min_distinct: 0,
+            min_entropy: 1.9,
+        };
+        assert!(by_entropy.keeps(0b00_01_10_11, 4, 2));
+        assert!(!by_entropy.keeps(0b00_01_10_01, 4, 2));
+
+        let mut store = HashShards::new(0, 0.0);
+        for kmer in [0b00_01_00_01u64, 0b00_01_10_01, 0b00_01_10_11] {
+            store.insert(&kmer);
+        }
+        let removed = store.retain(|kmer| filter.keeps(*kmer, 4, 2));
+        assert_eq!(removed, 1);
+        assert_eq!(store.count(), 2);
+        assert!(!store.contains(&0b00_01_00_01));
+    }
+}
+
+#[cfg(test)]
+mod wobble_tests {
+    use super::*;
+
+    fn seeds(seq: &[u8], k: usize) -> Vec<(u32, u64)> {
+        let t = Translator::new(Alphabet::Wobble, k);
+        let mut out = Vec::new();
+        t.for_each_kmer(seq, |start, _, kmer| {
+            out.push((start, kmer));
+            true
+        });
+        out
+    }
+
+    fn revcomp(seq: &[u8]) -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                other => *other,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wobble_seeds_ignore_every_third_base_and_match_either_strand() {
+        let seq = b"ATGGCTAAACGTTTGACCGGTATCCAGGAATGCTTAGCAAGTCCGATTGA".to_vec();
+        let k = 4; // span 11
+        let a = seeds(&seq, k);
+        assert_eq!(a.len(), seq.len() - 11 + 1);
+        assert_eq!(a[0].0, 0);
+        // Explicit value of the first window: letters at offsets (0,1) (3,4) (6,7) (9,10).
+        let enc = |b: u8| encode(b).unwrap();
+        let fwd = [0usize, 3, 6, 9]
+            .iter()
+            .fold(0u64, |v, &o| (v << 4) | (enc(seq[o]) << 2) | enc(seq[o + 1]));
+        let rc = revcomp(&seq[..11]);
+        let rev = [0usize, 3, 6, 9]
+            .iter()
+            .fold(0u64, |v, &o| (v << 4) | (enc(rc[o]) << 2) | enc(rc[o + 1]));
+        assert_eq!(a[0].1, fwd.min(rev));
+
+        // Changing every third base (offsets 2, 5, 8, ...) keeps the seeds of that phase.
+        let mut changed = seq.clone();
+        for i in (2..changed.len()).step_by(3) {
+            changed[i] = if changed[i] == b'A' { b'C' } else { b'A' };
+        }
+        let b = seeds(&changed, k);
+        for (x, y) in a.iter().zip(&b) {
+            if x.0 % 3 == 0 {
+                assert_eq!(x.1, y.1, "start {}", x.0);
+            }
+        }
+        assert!(a.iter().zip(&b).any(|(x, y)| x.1 != y.1));
+
+        // The reverse complement gives the same seeds in reverse order.
+        let mut c: Vec<u64> = seeds(&revcomp(&seq), k).into_iter().map(|s| s.1).collect();
+        c.reverse();
+        assert_eq!(a.iter().map(|s| s.1).collect::<Vec<_>>(), c);
+
+        // An N interrupts: no seed covers it.
+        let mut with_n = seq.clone();
+        with_n[20] = b'N';
+        for (start, _) in seeds(&with_n, k) {
+            assert!(start as usize > 20 || (start as usize) + 11 <= 20);
+        }
+    }
 }
 
 #[cfg(test)]
